@@ -40,6 +40,15 @@ import (
 	fdbv1beta2 "github.com/FoundationDB/fdb-kubernetes-operator/v2/api/v1beta2"
 )
 
+const (
+	// monitorReportGracePeriod is the time a monitor gets after the creation of a Pod to report its annotations before
+	// the operator notifies it.
+	monitorReportGracePeriod = 2 * time.Minute
+
+	// monitorNotifyInterval is the minimum time between two notifications of a monitor that has not reported.
+	monitorNotifyInterval = 5 * time.Minute
+)
+
 // updatePodConfig provides a reconciliation step for updating the dynamic conf
 // for all Pods.
 type updatePodConfig struct{}
@@ -220,5 +229,35 @@ func shouldSyncPodConfig(
 		return !reported
 	}
 
-	return false
+	return monitorMustBeNotified(pod)
+}
+
+// monitorMustBeNotified returns true if the monitor of a Pod that uses the unified image has not reported its
+// annotations, although the Pod is older than monitorReportGracePeriod. The monitor writes the annotations once after it
+// loaded a configuration and only retries when it is notified, by an outdated ConfigMap annotation with a newer
+// timestamp than its last configuration load. If this write fails, e.g. because on a transient issue.
+// Notifications are rate limited by monitorNotifyInterval. Newer monitor versions from 7.4.11 and 8.0.1 will
+// automatically retry to update the annotation.
+func monitorMustBeNotified(pod *corev1.Pod) bool {
+	if internal.GetImageType(pod) != fdbv1beta2.ImageTypeUnified {
+		return false
+	}
+
+	_, reportedConfiguration := pod.Annotations[api.CurrentConfigurationAnnotation]
+	_, reportedEnvironment := pod.Annotations[api.EnvironmentAnnotation]
+	if reportedConfiguration && reportedEnvironment {
+		return false
+	}
+
+	if time.Since(pod.CreationTimestamp.Time) < monitorReportGracePeriod {
+		return false
+	}
+
+	// An unparsable timestamp is treated like a missing one, a new notification replaces it.
+	lastNotified, err := strconv.ParseInt(pod.Annotations[api.OutdatedConfigMapAnnotation], 10, 64)
+	if err != nil {
+		return true
+	}
+
+	return time.Since(time.Unix(lastNotified, 0)) >= monitorNotifyInterval
 }

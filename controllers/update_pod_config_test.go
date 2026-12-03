@@ -22,10 +22,14 @@ package controllers
 
 import (
 	"context"
+	"maps"
+	"strconv"
+	"time"
 
 	"github.com/FoundationDB/fdb-kubernetes-operator/v2/internal"
 	"github.com/apple/foundationdb/fdbkubernetesmonitor/api"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -158,5 +162,60 @@ var _ = Describe("updatePodConfig", func() {
 			map[string]string{fdbv1beta2.LastConfigMapKey: "hash"},
 			false,
 		),
+	)
+
+	DescribeTable(
+		"when deciding if the config of a unified image Pod must be synced because the monitor has not reported",
+		func(
+			imageType fdbv1beta2.ImageType,
+			podAge time.Duration,
+			reported map[string]string,
+			lastNudge *time.Duration,
+			expected bool,
+		) {
+			testCluster := internal.CreateDefaultCluster()
+			testCluster.Spec.ImageType = new(fdbv1beta2.ImageTypeUnified)
+
+			testPod := &corev1.Pod{}
+			testPod.CreationTimestamp = metav1.NewTime(time.Now().Add(-podAge))
+			testPod.Annotations = map[string]string{
+				fdbv1beta2.LastConfigMapKey:    "hash",
+				fdbv1beta2.ImageTypeAnnotation: string(imageType),
+			}
+			maps.Copy(testPod.Annotations, reported)
+			if lastNudge != nil {
+				testPod.Annotations[api.OutdatedConfigMapAnnotation] = strconv.FormatInt(
+					time.Now().Add(-*lastNudge).Unix(),
+					10,
+				)
+			}
+
+			Expect(shouldSyncPodConfig(testCluster, testPod, "hash")).To(Equal(expected))
+		},
+		Entry("the monitor has reported the configuration and the environment",
+			fdbv1beta2.ImageTypeUnified, time.Hour,
+			map[string]string{
+				api.CurrentConfigurationAnnotation: "{}",
+				api.EnvironmentAnnotation:          "{}",
+			},
+			nil, false),
+		Entry("the monitor has reported nothing and the Pod is old",
+			fdbv1beta2.ImageTypeUnified, time.Hour, nil, nil, true),
+		Entry("the monitor has only reported the configuration",
+			fdbv1beta2.ImageTypeUnified, time.Hour,
+			map[string]string{api.CurrentConfigurationAnnotation: "{}"},
+			nil, true),
+		Entry("the monitor has only reported the environment",
+			fdbv1beta2.ImageTypeUnified, time.Hour,
+			map[string]string{api.EnvironmentAnnotation: "{}"},
+			nil, true),
+		Entry("the monitor has reported nothing but the Pod was just created",
+			fdbv1beta2.ImageTypeUnified, 10*time.Second, nil, nil, false),
+		Entry("the monitor has reported nothing but was notified recently",
+			fdbv1beta2.ImageTypeUnified, time.Hour, nil, new(time.Minute), false),
+		Entry("the monitor has reported nothing and the last notification is old",
+			fdbv1beta2.ImageTypeUnified, time.Hour, nil, new(time.Hour), true),
+		Entry("the Pod uses the split image",
+			fdbv1beta2.ImageTypeSplit, time.Hour, nil, nil, false),
 	)
 })
